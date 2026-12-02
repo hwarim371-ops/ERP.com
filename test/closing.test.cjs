@@ -112,3 +112,40 @@ test('retains compatibility with stored VAT number strings and explains invalid 
   const invalid = { ...account, vatReports: [{ date: '2026-10-31', amount: '1-2' }] };
   assert.throws(() => finish([october], '2026-10', { account: invalid }), /현장 설정의 은행 부가세 기록/);
 });
+
+test('annual export reconciles finalized transactions and keeps month-end balances separate', () => {
+  const opening = entry('opening', '', 50000, { openingEntry: true });
+  const payable = entry('payable', '2026-10-20', -30000, { isPlanned: true });
+  const closedOctober = { ...october, closedPeriod: '2026-10' };
+  const closedNovember = { ...november, closedPeriod: '2026-11' };
+  const reports = [
+    { periodKey: '2026-11', blocks: [opening, closedOctober, closedNovember, payable] },
+    { periodKey: '2026-10', blocks: [opening, closedOctober, payable] },
+  ];
+  const accounts = [{ id: 'site', name: '현장 A', reports }];
+  const originalArchive = JSON.stringify(accounts);
+  const { transactions, monthEnd } = core.yearlyReportRows(accounts);
+  assert.deepEqual(Array.from(transactions, row => [row.transactionId, row.reportMonth]), [
+    ['oct', '2026-10'], ['nov', '2026-11'],
+  ]);
+  assert.equal(transactions.reduce((sum, row) => sum + row.amount, 0), 330000);
+  assert.equal(monthEnd.filter(row => row.openingEntry).length, 2);
+  assert.equal(monthEnd.filter(row => row.isPlanned).length, 2);
+  assert.equal(JSON.stringify(accounts), originalArchive);
+});
+
+test('annual export keeps report-only revisions and does not merge transactions across sites', () => {
+  const undated = entry('legacy', '', 40000);
+  const corrected = { ...undated, amount: 45000, closedPeriod: '2026-12' };
+  const accounts = [
+    { id: 'site', name: '현장 A', reports: [
+      { periodKey: '2026-10', blocks: [undated] },
+      { periodKey: '2026-12', blocks: [corrected], liveLinkDetached: true },
+    ] },
+    { id: 'other', name: '현장 B', reports: [{ periodKey: '2026-11', blocks: [undated] }] },
+  ];
+  const { transactions } = core.yearlyReportRows(accounts);
+  assert.deepEqual(Array.from(transactions, row => [row.accountName, row.reportMonth, row.amount]), [
+    ['현장 A', '2026-12', 45000], ['현장 B', '2026-11', 40000],
+  ]);
+});
