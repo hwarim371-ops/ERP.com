@@ -16459,14 +16459,19 @@ var ErpCore = (() => {
     }
     return copy;
   };
-  const normalizeSnapshot = data => ({ ...data, schemaVersion: 4,
-    blocks: (data.blocks || []).map((block, i) => normalizeItem(block, block.accountId, String(i))),
-    accountsData: (data.accountsData || []).map(account => ({ ...account, reportData: (validateReports(account.reportData), account.reportData || []).map(report=>{
-      const match=String(report.month||'').match(/(20\d{2})\D+(\d{1,2})/),period=match?`${match[1]}-${match[2].padStart(2,'0')}`:'';
-      return report.periodKey||!periodValid(period)?report:{...report,periodKey:period};
-    }) })),
-    appSettings: data.appSettings || {},
-  });
+  const normalizeSnapshot = data => {
+    // A missing collection is not evidence that every transaction was deleted.
+    if (!Array.isArray(data?.accountsData) || !Array.isArray(data?.blocks))
+      throw new Error('장부의 통장 또는 거래 목록이 누락되었습니다. 원본을 확인해주세요.');
+    return { ...data, schemaVersion: 4,
+      blocks: data.blocks.map((block, i) => normalizeItem(block, block.accountId, String(i))),
+      accountsData: data.accountsData.map(account => ({ ...account, reportData: (validateReports(account.reportData), account.reportData || []).map(report=>{
+        const match=String(report.month||'').match(/(20\d{2})\D+(\d{1,2})/),period=match?`${match[1]}-${match[2].padStart(2,'0')}`:'';
+        return report.periodKey||!periodValid(period)?report:{...report,periodKey:period};
+      }) })),
+      appSettings: data.appSettings || {},
+    };
+  };
   const mapLeaves = (item, update) => {
     if (!children(item).length) return update({ ...item });
     const key = item.subItems?.length ? 'subItems' : 'childItems';
@@ -16699,6 +16704,51 @@ var ErpCore = (() => {
       local.blocks=[...local.blocks.filter(b=>b.accountId!==account.id),...clone(selected.blocks)];
       remote.blocks=[...remote.blocks.filter(b=>b.accountId!==account.id),...clone(selected.blocks)];
     }
+    // Splitting or settling a portion changes the parent amount and adds a new
+    // transaction. Concurrent sessions allocate different IDs for that portion.
+    // Compare the related blocks together, including nested and moved portions.
+    const chosenBlocks = new Map();
+    const hasAllocation = item => item.splitFrom || item.settlementOf || children(item).some(hasAllocation);
+    if ((local.blocks.some(hasAllocation) || remote.blocks.some(hasAllocation)) &&
+        !same(local.blocks,base.blocks) && !same(remote.blocks,base.blocks) && !same(local.blocks,remote.blocks)) {
+      const existing = new Set(), links = new Map(), sources = new Set();
+      const link = (a,b) => {
+        if (!links.has(a)) links.set(a,new Set());
+        links.get(a).add(b);
+      };
+      const connect = (a,b) => { link(a,b); link(b,a); };
+      for (const data of [base,local,remote]) {
+        for (const block of data.blocks) {
+          for (const entry of leaves([block])) {
+            const key = entry.transactionId;
+            connect('block:'+block.id, 'txn:'+key);
+            if (data === base) existing.add(key);
+            else if (!existing.has(key)) {
+              for (const origin of [entry.splitFrom,entry.settlementOf]) {
+                if (!origin || origin === key) continue;
+                connect('txn:'+key,'txn:'+origin);
+                sources.add('txn:'+origin);
+              }
+            }
+          }
+        }
+      }
+      const visited = new Set();
+      for (const source of sources) {
+        if (visited.has(source)) continue;
+        const component = new Set([source]);
+        for (const key of component) {
+          visited.add(key);
+          for (const related of links.get(key) || []) component.add(related);
+        }
+        const relatedBlocks = data => data.blocks.filter(block => component.has('block:'+block.id));
+        const b = relatedBlocks(base), l = relatedBlocks(local), r = relatedBlocks(remote);
+        if (same(l,b) || same(r,b) || same(l,r)) continue;
+        const chosen = conflict(b,l,r,'blocks/'+source.slice(4)+'/allocation');
+        for (const block of [...b,...l,...r]) chosenBlocks.set(block.id,undefined);
+        for (const block of chosen) chosenBlocks.set(block.id,block);
+      }
+    }
     const merge = (b,l,r,path) => {
       if (same(l,b)) return r;
       if (same(r,b) || same(l,r)) return l;
@@ -16712,7 +16762,8 @@ var ErpCore = (() => {
           let preferred = !same(lo,common) ? l : r;
           if (!same(lo,common) && !same(ro,common) && !same(lo,ro)) preferred = conflict(b,l,r,`${path}/order`) || r;
           const order = [...new Set([...preferred.map(x=>x.id),...r.map(x=>x.id),...l.map(x=>x.id)])];
-          return order.map(key=>merge(bm.get(key),lm.get(key),rm.get(key),`${path}/${key}`)).filter(x=>x!==undefined);
+          return order.map(key=>path === 'blocks' && chosenBlocks.has(key) ? chosenBlocks.get(key)
+            : merge(bm.get(key),lm.get(key),rm.get(key),`${path}/${key}`)).filter(x=>x!==undefined);
         }
       } else if (b && l && r && typeof b === 'object' && typeof l === 'object' && typeof r === 'object' && !Array.isArray(l) && !Array.isArray(r)) {
         const obj={};
@@ -16973,6 +17024,7 @@ if (typeof module !== 'undefined') module.exports = ErpCore;
       throw new Error('서버 저장 확인번호가 일치하지 않습니다. 수정본을 보존했습니다.');
     }
     const remote = ErpCore.normalizeSnapshot(response.snapshot);
+    ErpCore.validate(remote);
     const local = ref.current.data;
     const after = ErpCore.mergeSnapshots(pending.local, local, remote);
     const hasConflict = after.conflicts.length > 0;
@@ -17008,6 +17060,8 @@ if (typeof module !== 'undefined') module.exports = ErpCore;
     busyState('resolve');
     try {
       await persist('before-conflict-resolution');
+      if (ref.current.data !== conflict.local && ref.current.data !== conflict.snapshot)
+        throw new Error('비교 중 장부가 변경되었습니다. 현재 수정본을 유지했습니다. 다시 비교해주세요.');
       ref.current.reconcileBase = null;
       setServerBase(conflict.remote);
       setLocalData(merged.snapshot);
@@ -17019,7 +17073,25 @@ if (typeof module !== 'undefined') module.exports = ErpCore;
       busyState('');
     }
   };
-  const backups=async()=>{const rows=(await ErpServices.local('list')).filter(row=>row.scope?.startsWith(`${url}:`)).sort((a,b)=>b.savedAt.localeCompare(a.savedAt));let legacy=[];try{legacy=JSON.parse(localStorage.getItem('hwarim_erp_cloud_backups_v1')||'[]').filter(row=>Array.isArray(row.data?.accountsData)&&Array.isArray(row.data?.blocks)).map((row,i)=>({...row,key:`legacy_${i}`,reason:'이전 버전 백업',savedAt:row.savedAt||row.createdAt||row.data.lastSavedAt}));}catch(ignored){}return[...rows,...legacy];};const restore=async snapshot=>{if(ref.current.busy||editing())throw new Error('진행 중인 저장 또는 편집을 먼저 마쳐주세요.');if(ref.current.pending)throw new Error('확인 대기 중인 저장이 있습니다. 클라우드 저장을 눌러 결과를 먼저 확인해주세요.');const next=ErpCore.normalizeSnapshot(snapshot);ErpCore.validate(next);await persist('before-restore');changeAll(next);await persist('restored');setStatus('복원 초안 · 클라우드 저장 필요');};return{data,base,user:storageError?{...user,role:'viewer'}:user,busy,status,error,dirty,storageError,localSavedAt,connect,api,update,changeAll,save,refresh,persist,backups,restore,conflict,resolveConflict,dismissConflict:()=>setConflict(null),editorRef,externalEditorRef,recovery,setRecovery,reportError};}function ErpWindow({title,onClose,children,wide=false}){const ref=React.useRef(null);React.useEffect(()=>{const previous=document.activeElement;ref.current?.focus();const key=e=>{if(e.key==='Escape')onClose();};window.addEventListener('keydown',key);return()=>{window.removeEventListener('keydown',key);previous?.focus?.();};},[]);return React.createElement("div",{className:"erp-overlay",onClick:e=>e.stopPropagation()},React.createElement("section",{className:`erp-window ${wide?'erp-wide':''}`,role:"dialog","aria-modal":"true","aria-label":title,tabIndex:"-1",ref:ref},React.createElement("header",null,React.createElement("h2",null,title),React.createElement("button",{type:"button",className:"erp-icon",title:"\uB2EB\uAE30","aria-label":"\uB2EB\uAE30",onClick:onClose},React.createElement("i",{className:"ph-bold ph-x","aria-hidden":"true"}))),children));}function CloudConnection({cloud}){if(!cloud.error)return React.createElement("main",{className:"erp-connection"},React.createElement("section",{className:"erp-connection-loading",role:"status","aria-live":"polite","aria-busy":"true"},React.createElement("i",{className:"ph-bold ph-gear-six erp-loading-gear","aria-hidden":"true"}),React.createElement("p",null,"\uBD88\uB7EC\uC624\uB294 \uC911...")));return React.createElement("main",{className:"erp-connection"},React.createElement("section",null,React.createElement("div",{className:"erp-connection-brand"},React.createElement(HwarimLogo,null),React.createElement("h1",null,"\uD654\uB9BC ERP")),React.createElement("h2",{role:"status"},"\uC7A5\uBD80\uB97C \uBD88\uB7EC\uC624\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4"),React.createElement("p",{className:"erp-error",role:"alert"},cloud.error),React.createElement("button",{className:"erp-primary",disabled:!!cloud.busy,onClick:cloud.connect},React.createElement("i",{className:"ph-bold ph-arrows-clockwise","aria-hidden":"true"})," \uB2E4\uC2DC \uBD88\uB7EC\uC624\uAE30")));}function ConflictPanel({cloud}){const[choices,setChoices]=React.useState({}),[error,setError]=React.useState('');React.useEffect(()=>{setChoices({});setError('');},[cloud.conflict]);if(!cloud.conflict)return null;const readable=value=>value===undefined?'삭제됨':typeof value==='object'?JSON.stringify(value,null,2):String(value);const label=path=>{const names={accountsData:'통장',blocks:'자금박스',appSettings:'설정',amount:'금액',label:'이름',order:'표시 순서',isPlanned:'미지급',vatMode:'부가세',subItems:'하위',childItems:'소항목',reportData:'결산',settlement:'결산·이월 장부 전체'};return path.split('/').map(key=>names[key]||[...cloud.data.accountsData,...ErpCore.leaves(cloud.data.blocks),...cloud.data.blocks].find(item=>item.id===key)?.label||cloud.data.accountsData.find(a=>a.id===key)?.name||key).join(' / ');};return React.createElement(ErpWindow,{title:"\uBCC0\uACBD\uC0AC\uD56D \uBE44\uAD50",wide:true,onClose:()=>{if(!cloud.busy)cloud.dismissConflict();}},React.createElement("div",{className:"erp-window-body"},React.createElement("p",{className:"erp-warning"},cloud.conflict.afterReceipt ? '앞선 저장이 확인되었습니다. 추가로 충돌한 수정은 아직 서버에 반영되지 않았습니다. 적용할 값을 선택해주세요.' : "\uC11C\uBC84 \uC6D0\uBCF8\uC740 \uC544\uC9C1 \uBCC0\uACBD\uD558\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4. \uAC19\uC740 \uD56D\uBAA9\uC5D0 \uB300\uD55C \uC218\uC815\uB9CC \uC120\uD0DD\uD574\uC8FC\uC138\uC694."),cloud.conflict.details.map(entry=>React.createElement("section",{key:entry.path,className:"erp-conflict"},React.createElement("h3",null,label(entry.path)),React.createElement("div",{className:"erp-compare"},[['mine','내 수정'],['server','서버 수정']].map(([key,title])=>React.createElement("label",{key:key},React.createElement("span",null,React.createElement("input",{type:"radio",name:entry.path,checked:choices[entry.path]===key,onChange:()=>setChoices({...choices,[entry.path]:key})}),title),React.createElement("pre",null,readable(entry[key]))))))),!!cloud.conflict.conflicts.length&&!cloud.conflict.details.length&&React.createElement("p",{className:"erp-error"},"\uC790\uB8CC \uC5F0\uACB0\uC774 \uCDA9\uB3CC\uD588\uC2B5\uB2C8\uB2E4. \uB0B4 \uC218\uC815\uBCF8\uC744 \uBC31\uC5C5\uD55C \uB4A4 \uAD00\uB9AC\uC790\uAC00 \uD655\uC778\uD574\uC57C \uD569\uB2C8\uB2E4."),error&&React.createElement("p",{className:"erp-error"},error)),React.createElement("footer",null,React.createElement("button",{className:"erp-button",onClick:()=>ErpServices.download(new Blob([JSON.stringify(cloud.data,null,2)],{type:'application/json'}),'ERP_충돌수정본.json')},"\uB0B4 \uC218\uC815\uBCF8 \uBC31\uC5C5"),React.createElement("button",{className:"erp-primary",disabled:!!cloud.busy,onClick:async()=>{try{await cloud.resolveConflict(choices);}catch(err){setError(err.message);}}},"\uC120\uD0DD\uD55C \uB0B4\uC6A9 \uBC18\uC601")));}function HistoryPanel({cloud,onClose}){const[tab,setTab]=React.useState(cloud.recovery==='cloud'?'cloud':'local'),[rows,setRows]=React.useState([]),[selected,setSelected]=React.useState(null),[error,setError]=React.useState(''),[busy,setBusy]=React.useState(false);const[cursor,setCursor]=React.useState(null),generation=React.useRef(0);React.useEffect(()=>{let active=true;generation.current++;setRows([]);setCursor(null);setBusy(true);setError('');setSelected(null);(tab==='local'?cloud.backups().then(entries=>({entries})):cloud.api('history',undefined,{quiet:true})).then(r=>{if(active){setRows(r.entries);setCursor(r.nextBeforeRow||null);}}).catch(e=>{if(active)setError(e.message);}).finally(()=>{if(active)setBusy(false);});return()=>{active=false;generation.current++;};},[tab]);
+  const backups=async()=>{const rows=(await ErpServices.local('list')).filter(row=>row.scope?.startsWith(`${url}:`)).sort((a,b)=>b.savedAt.localeCompare(a.savedAt));let legacy=[];try{legacy=JSON.parse(localStorage.getItem('hwarim_erp_cloud_backups_v1')||'[]').filter(row=>Array.isArray(row.data?.accountsData)&&Array.isArray(row.data?.blocks)).map((row,i)=>({...row,key:`legacy_${i}`,reason:'이전 버전 백업',savedAt:row.savedAt||row.createdAt||row.data.lastSavedAt}));}catch(ignored){}return[...rows,...legacy];};
+  const restore = async snapshot => {
+    if (ref.current.busy || editing()) throw new Error('진행 중인 저장 또는 편집을 먼저 마쳐주세요.');
+    if (ref.current.pending) throw new Error('확인 대기 중인 저장이 있습니다. 클라우드 저장을 눌러 결과를 먼저 확인해주세요.');
+    const next = ErpCore.normalizeSnapshot(snapshot);
+    ErpCore.validate(next);
+    const generation = ref.current.generation;
+    busyState('restore');
+    try {
+      await persist('before-restore');
+      if (generation !== ref.current.generation || editing())
+        throw new Error('복원 중 변경된 내역이 있어 현재 수정본을 유지했습니다. 다시 확인해주세요.');
+      changeAll(next);
+      setConflict(null);
+      await persist('restored');
+      if (ref.current.data === next) setStatus('복원 초안 · 클라우드 저장 필요');
+    } finally { busyState(''); }
+  };
+  return{data,base,user:storageError?{...user,role:'viewer'}:user,busy,status,error,dirty,storageError,localSavedAt,connect,api,update,changeAll,save,refresh,persist,backups,restore,conflict,resolveConflict,dismissConflict:()=>setConflict(null),editorRef,externalEditorRef,recovery,setRecovery,reportError};}function ErpWindow({title,onClose,children,wide=false}){const ref=React.useRef(null);React.useEffect(()=>{const previous=document.activeElement;ref.current?.focus();const key=e=>{if(e.key==='Escape')onClose();};window.addEventListener('keydown',key);return()=>{window.removeEventListener('keydown',key);previous?.focus?.();};},[]);return React.createElement("div",{className:"erp-overlay",onClick:e=>e.stopPropagation()},React.createElement("section",{className:`erp-window ${wide?'erp-wide':''}`,role:"dialog","aria-modal":"true","aria-label":title,tabIndex:"-1",ref:ref},React.createElement("header",null,React.createElement("h2",null,title),React.createElement("button",{type:"button",className:"erp-icon",title:"\uB2EB\uAE30","aria-label":"\uB2EB\uAE30",onClick:onClose},React.createElement("i",{className:"ph-bold ph-x","aria-hidden":"true"}))),children));}function CloudConnection({cloud}){if(!cloud.error)return React.createElement("main",{className:"erp-connection"},React.createElement("section",{className:"erp-connection-loading",role:"status","aria-live":"polite","aria-busy":"true"},React.createElement("i",{className:"ph-bold ph-gear-six erp-loading-gear","aria-hidden":"true"}),React.createElement("p",null,"\uBD88\uB7EC\uC624\uB294 \uC911...")));return React.createElement("main",{className:"erp-connection"},React.createElement("section",null,React.createElement("div",{className:"erp-connection-brand"},React.createElement(HwarimLogo,null),React.createElement("h1",null,"\uD654\uB9BC ERP")),React.createElement("h2",{role:"status"},"\uC7A5\uBD80\uB97C \uBD88\uB7EC\uC624\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4"),React.createElement("p",{className:"erp-error",role:"alert"},cloud.error),React.createElement("button",{className:"erp-primary",disabled:!!cloud.busy,onClick:cloud.connect},React.createElement("i",{className:"ph-bold ph-arrows-clockwise","aria-hidden":"true"})," \uB2E4\uC2DC \uBD88\uB7EC\uC624\uAE30")));}function ConflictPanel({cloud}){const[choices,setChoices]=React.useState({}),[error,setError]=React.useState('');React.useEffect(()=>{setChoices({});setError('');},[cloud.conflict]);if(!cloud.conflict)return null;const readable=value=>value===undefined?'삭제됨':typeof value==='object'?JSON.stringify(value,null,2):String(value);const label=path=>{const names={accountsData:'통장',blocks:'자금박스',appSettings:'설정',amount:'금액',label:'이름',order:'표시 순서',isPlanned:'미지급',vatMode:'부가세',subItems:'하위',childItems:'소항목',reportData:'결산',settlement:'결산·이월 장부 전체',allocation:'분할·부분 처리 관련 자금박스 전체'};return path.split('/').map(key=>names[key]||[...cloud.data.accountsData,...ErpCore.leaves(cloud.data.blocks),...cloud.data.blocks].find(item=>item.id===key)?.label||cloud.data.accountsData.find(a=>a.id===key)?.name||key).join(' / ');};return React.createElement(ErpWindow,{title:"\uBCC0\uACBD\uC0AC\uD56D \uBE44\uAD50",wide:true,onClose:()=>{if(!cloud.busy)cloud.dismissConflict();}},React.createElement("div",{className:"erp-window-body"},React.createElement("p",{className:"erp-warning"},cloud.conflict.afterReceipt ? '앞선 저장이 확인되었습니다. 추가로 충돌한 수정은 아직 서버에 반영되지 않았습니다. 적용할 값을 선택해주세요.' : "\uC11C\uBC84 \uC6D0\uBCF8\uC740 \uC544\uC9C1 \uBCC0\uACBD\uD558\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4. \uAC19\uC740 \uD56D\uBAA9\uC5D0 \uB300\uD55C \uC218\uC815\uB9CC \uC120\uD0DD\uD574\uC8FC\uC138\uC694."),cloud.conflict.details.map(entry=>React.createElement("section",{key:entry.path,className:"erp-conflict"},React.createElement("h3",null,label(entry.path)),React.createElement("div",{className:"erp-compare"},[['mine','내 수정'],['server','서버 수정']].map(([key,title])=>React.createElement("label",{key:key},React.createElement("span",null,React.createElement("input",{type:"radio",name:entry.path,checked:choices[entry.path]===key,onChange:()=>setChoices({...choices,[entry.path]:key})}),title),React.createElement("pre",null,readable(entry[key]))))))),!!cloud.conflict.conflicts.length&&!cloud.conflict.details.length&&React.createElement("p",{className:"erp-error"},"\uC790\uB8CC \uC5F0\uACB0\uC774 \uCDA9\uB3CC\uD588\uC2B5\uB2C8\uB2E4. \uB0B4 \uC218\uC815\uBCF8\uC744 \uBC31\uC5C5\uD55C \uB4A4 \uAD00\uB9AC\uC790\uAC00 \uD655\uC778\uD574\uC57C \uD569\uB2C8\uB2E4."),error&&React.createElement("p",{className:"erp-error"},error)),React.createElement("footer",null,React.createElement("button",{className:"erp-button",onClick:()=>ErpServices.download(new Blob([JSON.stringify(cloud.data,null,2)],{type:'application/json'}),'ERP_충돌수정본.json')},"\uB0B4 \uC218\uC815\uBCF8 \uBC31\uC5C5"),React.createElement("button",{className:"erp-primary",disabled:!!cloud.busy,onClick:async()=>{try{await cloud.resolveConflict(choices);}catch(err){setError(err.message);}}},"\uC120\uD0DD\uD55C \uB0B4\uC6A9 \uBC18\uC601")));}function HistoryPanel({cloud,onClose}){const[tab,setTab]=React.useState(cloud.recovery==='cloud'?'cloud':'local'),[rows,setRows]=React.useState([]),[selected,setSelected]=React.useState(null),[error,setError]=React.useState(''),[busy,setBusy]=React.useState(false);const[cursor,setCursor]=React.useState(null),generation=React.useRef(0);React.useEffect(()=>{let active=true;generation.current++;setRows([]);setCursor(null);setBusy(true);setError('');setSelected(null);(tab==='local'?cloud.backups().then(entries=>({entries})):cloud.api('history',undefined,{quiet:true})).then(r=>{if(active){setRows(r.entries);setCursor(r.nextBeforeRow||null);}}).catch(e=>{if(active)setError(e.message);}).finally(()=>{if(active)setBusy(false);});return()=>{active=false;generation.current++;};},[tab]);
   const switchTab = key => {
     if (key === tab) return;
     generation.current++;
